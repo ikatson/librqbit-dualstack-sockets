@@ -4,12 +4,13 @@ use std::{
 };
 
 use socket2::{Domain, Socket};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     Error,
     addr::{ToV6Mapped, TryToV4},
     bind_device::BindDevice,
+    recv::RecvBackoff,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -51,12 +52,32 @@ impl Default for BindOpts<'_> {
     }
 }
 
-pub struct MaybeDualstackSocket<S> {
-    socket: S,
-    addr_kind: SocketAddrKind,
+mod sealed {
+    /// The socket types [`super::MaybeDualstackSocket`] can wrap.
+    pub trait SocketType {
+        /// Extra state kept next to the socket. `()` unless needed.
+        type State: Default;
+    }
+}
+use sealed::SocketType;
+
+impl SocketType for Socket {
+    type State = ();
+}
+impl SocketType for tokio::net::TcpListener {
+    type State = ();
+}
+impl SocketType for tokio::net::UdpSocket {
+    type State = RecvBackoff;
 }
 
-impl<S> MaybeDualstackSocket<S> {
+pub struct MaybeDualstackSocket<S: SocketType> {
+    socket: S,
+    addr_kind: SocketAddrKind,
+    state: S::State,
+}
+
+impl<S: SocketType> MaybeDualstackSocket<S> {
     pub fn socket(&self) -> &S {
         &self.socket
     }
@@ -191,7 +212,11 @@ impl MaybeDualstackSocket<Socket> {
             .set_nonblocking(true)
             .map_err(Error::SetNonblocking)?;
 
-        Ok(Self { socket, addr_kind })
+        Ok(Self {
+            socket,
+            addr_kind,
+            state: Default::default(),
+        })
     }
 }
 
@@ -245,6 +270,7 @@ impl TryFrom<std::os::fd::OwnedFd> for MaybeDualstackSocket<tokio::net::TcpListe
             addr_kind,
             socket: tokio::net::TcpListener::from_std(std::net::TcpListener::from(sock))
                 .map_err(Error::TokioFromStd)?,
+            state: Default::default(),
         })
     }
 }
@@ -260,6 +286,7 @@ impl MaybeDualstackSocket<tokio::net::TcpListener> {
             socket: tokio::net::TcpListener::from_std(std::net::TcpListener::from(sock.socket))
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
+            state: Default::default(),
         })
     }
 
@@ -333,6 +360,8 @@ pub mod axum {
 impl MaybeDualstackSocket<tokio::net::UdpSocket> {
     pub fn bind_udp(addr: SocketAddr, opts: BindOpts) -> crate::Result<Self> {
         let sock = MaybeDualstackSocket::bind(addr, opts, true)?;
+        #[cfg(windows)]
+        crate::recv::disable_udp_reset_errors(&sock.socket);
 
         debug!(addr=?sock.bind_addr(), requested_addr=?addr, dualstack = sock.is_dualstack(), "listening on UDP");
 
@@ -340,12 +369,42 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
             socket: tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(sock.socket))
                 .map_err(Error::TokioFromStd)?,
             addr_kind: sock.addr_kind,
+            state: Default::default(),
         })
     }
 
+    /// Receives a datagram. Never returns an error.
+    ///
+    /// Errors that concern a single datagram, or a datagram sent earlier, are
+    /// skipped: e.g. an ICMP "port unreachable" reply, or on Windows a
+    /// datagram larger than `buf`. The skipped errors don't say which peer
+    /// they are about, so they can't be used to detect a dead peer.
+    ///
+    /// Errors about the socket itself are logged and retried, with an
+    /// exponential backoff, until a datagram arrives. The backoff is kept in
+    /// the socket, so a cancelled call neither shortens nor resets it.
+    ///
+    /// This is cancel safe.
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let (size, addr) = self.socket.recv_from(buf).await?;
-        Ok((size, addr.try_to_ipv4()))
+        loop {
+            let recv_backoff = &self.state;
+            recv_backoff.wait().await;
+            match self.socket.recv_from(buf).await {
+                Ok((size, addr)) => {
+                    if recv_backoff.on_success() {
+                        info!(addr=?self.bind_addr(), "receiving again");
+                    }
+                    return Ok((size, addr.try_to_ipv4()));
+                }
+                Err(e) if crate::recv::is_per_datagram_error(&e) => {
+                    debug!("ignoring receive error: {e:#}");
+                }
+                Err(e) => {
+                    let delay = recv_backoff.on_error();
+                    warn!(addr=?self.bind_addr(), ?delay, "error receiving, retrying after the delay: {e:#}");
+                }
+            }
+        }
     }
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
