@@ -144,8 +144,10 @@ impl MaybeDualstackSocket<Socket> {
                 .map_err(Error::ReuseAddress)?;
         }
 
+        // Not for a TCP listener: on Windows SO_REUSEADDR lets another socket bind the same port
+        // and share its connections, instead of only skipping TIME_WAIT as it does elsewhere.
         #[cfg(windows)]
-        if opts.reuseport || !is_udp {
+        if opts.reuseport {
             socket
                 .set_reuse_address(true)
                 .map_err(Error::ReuseAddress)?;
