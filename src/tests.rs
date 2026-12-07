@@ -459,3 +459,20 @@ async fn test_tcp_from_fd_wrong_socket() {
         "should not convert a UDP socket into a TCP listener",
     );
 }
+
+// A TCP port one listener holds can't be taken by another one. On Windows SO_REUSEADDR
+// would let the second bind succeed and share the port (both listeners get connections).
+#[tokio::test]
+async fn test_tcp_port_in_use_is_refused() {
+    setup_test_logging();
+    let opts = || BindOpts {
+        request_dualstack: true,
+        ..Default::default()
+    };
+    let first = TcpListener::bind_tcp(ipv6_unspecified(), opts()).unwrap();
+    let taken: SocketAddr = (Ipv6Addr::UNSPECIFIED, first.bind_addr().port()).into();
+    assert!(
+        TcpListener::bind_tcp(taken, opts()).is_err(),
+        "a second listener got {taken}"
+    );
+}
